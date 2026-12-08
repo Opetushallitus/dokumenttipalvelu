@@ -71,9 +71,10 @@ public class SiirtotiedostoPalvelu extends Dokumenttipalvelu {
     this.bucketTargetRoleArn = bucketTargetRoleArn;
   }
 
-  private String timeStamp() {
+  private String timeStamp(long executionStartedAtEpochMillis) {
     final DateTimeFormatter formatter = DateTimeFormatter.ofPattern("yyyy-MM-dd_HH.mm.ssXX");
-    return formatter.format(ZonedDateTime.now(DEFAULT_TIMEZONE));
+    return formatter.format(
+        Instant.ofEpochMilli(executionStartedAtEpochMillis).atZone(DEFAULT_TIMEZONE));
   }
 
   private Collection<String> tags(String sourceSystem, String subCategory) {
@@ -96,8 +97,28 @@ public class SiirtotiedostoPalvelu extends Dokumenttipalvelu {
     return false;
   }
 
+  /** Saves a siirtotiedosto document using the current time in the S3 key. */
+  public ObjectMetadata saveSiirtotiedosto(
+      final String sourceSystem,
+      final String subCategory,
+      final String additionalInfo,
+      final String executionId,
+      final int executionSubId,
+      final InputStream data,
+      final int retryCount) {
+    return saveSiirtotiedosto(
+        sourceSystem,
+        subCategory,
+        additionalInfo,
+        executionId,
+        executionSubId,
+        data,
+        retryCount,
+        System.currentTimeMillis());
+  }
+
   /**
-   * Saves siirtotiedosto document.
+   * Saves a siirtotiedosto document using the execution start time in the S3 key.
    *
    * @param sourceSystem Source system of this siirtotiedosto, e.g. kouta, ataru, etc. Value is
    *     mandatory.
@@ -112,6 +133,8 @@ public class SiirtotiedostoPalvelu extends Dokumenttipalvelu {
    * @param data Document's data input stream. Value is mandatory.
    * @param retryCount Number of retries performed in case save operation failed, and failure was
    *     caused by some temporary / recoverable error
+   * @param executionStartedAtEpochMillis Execution start time in milliseconds since the Unix epoch.
+   *     Use the same value for every file in the execution.
    * @return Metadata describing the document.
    */
   public ObjectMetadata saveSiirtotiedosto(
@@ -121,7 +144,8 @@ public class SiirtotiedostoPalvelu extends Dokumenttipalvelu {
       final String executionId,
       final int executionSubId,
       final InputStream data,
-      final int retryCount) {
+      final int retryCount,
+      final long executionStartedAtEpochMillis) {
 
     if (StringUtils.isEmpty(sourceSystem)) {
       throw new IllegalArgumentException("Source system cannot be empty");
@@ -137,7 +161,7 @@ public class SiirtotiedostoPalvelu extends Dokumenttipalvelu {
     }
     final String addInfoStr =
         StringUtils.isEmpty(additionalInfo) ? "" : String.format("_%s", additionalInfo);
-    final String timestamp = timeStamp();
+    final String timestamp = timeStamp(executionStartedAtEpochMillis);
     final String executionIdStr = String.format("%s_%d", executionId, executionSubId);
     final String documentId =
         String.format(

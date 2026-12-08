@@ -1,14 +1,17 @@
 package fi.vm.sade.valinta.dokumenttipalvelu;
 
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.concurrent.CompletableFuture.completedFuture;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.when;
 
 import fi.vm.sade.valinta.dokumenttipalvelu.dto.ObjectMetadata;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Paths;
+import java.time.Instant;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import org.junit.jupiter.api.Test;
@@ -55,6 +58,37 @@ public class SiirtotiedostoPalveluTest extends Testbase {
     assertNotNull(metadata);
     assertTrue(metadata.documentId.startsWith("source_sub__"));
     assertTrue(metadata.documentId.contains("_someInfo_"));
+  }
+
+  @Test
+  public void testFilesInSameExecutionUseExecutionStartTimeInKey() {
+    mockSequenceForSave(0, 0);
+    final long executionStartedAtEpochMillis = Instant.parse("2026-12-08T08:15:30Z").toEpochMilli();
+    final byte[] data = "[]".getBytes(UTF_8);
+
+    final ObjectMetadata firstFile =
+        siirtotiedostoPalvelu.saveSiirtotiedosto(
+            "source",
+            "sub",
+            "",
+            "execution",
+            1,
+            new ByteArrayInputStream(data),
+            0,
+            executionStartedAtEpochMillis);
+    final ObjectMetadata secondFile =
+        siirtotiedostoPalvelu.saveSiirtotiedosto(
+            "source",
+            "sub",
+            "",
+            "execution",
+            2,
+            new ByteArrayInputStream(data),
+            0,
+            executionStartedAtEpochMillis);
+
+    assertEquals("source/source_sub__2026-12-08_10.15.30+0200__execution_1.json", firstFile.key);
+    assertEquals("source/source_sub__2026-12-08_10.15.30+0200__execution_2.json", secondFile.key);
   }
 
   @Test
