@@ -241,21 +241,47 @@ public class Dokumenttipalvelu {
   public CompletableFuture<PutObjectResponse> putObject(
       final String key, final String fileName, final String contentType, final InputStream data) {
 
-    AsyncRequestBody body;
+    AsyncRequestBody body = ByteBuffersAsyncRequestBody.from(readData(data));
+    PutObjectRequest putObjectRequest = putObjectRequest(key, fileName, contentType).build();
+
+    return getClient().putObject(putObjectRequest, body);
+  }
+
+  protected byte[] readData(final InputStream data) {
     try {
-      body = ByteBuffersAsyncRequestBody.from(IoUtils.toByteArray(data));
+      return IoUtils.toByteArray(data);
     } catch (final IOException e) {
       throw new RuntimeException("Error reading input data", e);
     }
-    PutObjectRequest putObjectRequest =
-        PutObjectRequest.builder()
-            .bucket(bucketName)
-            .key(key)
-            .contentType(contentType)
-            .metadata(Collections.singletonMap(METADATA_FILENAME, fileName))
-            .build();
+  }
 
-    return getClient().putObject(putObjectRequest, body);
+  /**
+   * Puts a document to S3 only if the key does not already exist.
+   *
+   * @param key Document key
+   * @param fileName File name, will be saved as part of document's metadata
+   * @param contentType Document's content type
+   * @param content Document's data
+   * @return Response from AWS, or a failed future if the key already exists
+   */
+  protected CompletableFuture<PutObjectResponse> putObjectIfAbsent(
+      final String key, final String fileName, final String contentType, final byte[] content) {
+    return getClient()
+        .putObject(
+            putObjectRequest(key, fileName, contentType)
+                .ifNoneMatch("*")
+                .checksumAlgorithm(ChecksumAlgorithm.SHA256)
+                .build(),
+            AsyncRequestBody.fromBytes(content));
+  }
+
+  private PutObjectRequest.Builder putObjectRequest(
+      final String key, final String fileName, final String contentType) {
+    return PutObjectRequest.builder()
+        .bucket(bucketName)
+        .key(key)
+        .contentType(contentType)
+        .metadata(Collections.singletonMap(METADATA_FILENAME, fileName));
   }
 
   /**
@@ -267,22 +293,43 @@ public class Dokumenttipalvelu {
    */
   public CompletableFuture<ObjectMetadata> getObjectAttributesASync(
       final String id, final String key) {
+    return getObjectAttributesResponseAsync(
+            key, ObjectAttributes.E_TAG, ObjectAttributes.OBJECT_SIZE)
+        .thenApply(attributesResponse -> toObjectMetadata(id, key, attributesResponse));
+  }
+
+  /**
+   * Fetches the object attributes and checksum of the given document object.
+   *
+   * @param key Document key
+   * @return Object attributes including the SHA-256 checksum when available
+   */
+  protected CompletableFuture<GetObjectAttributesResponse> getObjectAttributesWithChecksumAsync(
+      final String key) {
+    return getObjectAttributesResponseAsync(
+        key, ObjectAttributes.E_TAG, ObjectAttributes.OBJECT_SIZE, ObjectAttributes.CHECKSUM);
+  }
+
+  private CompletableFuture<GetObjectAttributesResponse> getObjectAttributesResponseAsync(
+      final String key, final ObjectAttributes... attributes) {
     return getClient()
         .getObjectAttributes(
             GetObjectAttributesRequest.builder()
                 .bucket(bucketName)
                 .key(key)
-                .objectAttributes(ObjectAttributes.E_TAG, ObjectAttributes.OBJECT_SIZE)
-                .build())
-        .thenApply(
-            attributesResponse ->
-                new ObjectMetadata(
-                    key,
-                    id,
-                    extractTags(key),
-                    attributesResponse.lastModified(),
-                    attributesResponse.objectSize(),
-                    attributesResponse.eTag()));
+                .objectAttributes(attributes)
+                .build());
+  }
+
+  protected ObjectMetadata toObjectMetadata(
+      final String id, final String key, final GetObjectAttributesResponse attributesResponse) {
+    return new ObjectMetadata(
+        key,
+        id,
+        extractTags(key),
+        attributesResponse.lastModified(),
+        attributesResponse.objectSize(),
+        attributesResponse.eTag());
   }
 
   /**

@@ -4,6 +4,8 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.concurrent.CompletableFuture.completedFuture;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import fi.vm.sade.valinta.dokumenttipalvelu.dto.ObjectMetadata;
@@ -11,10 +13,14 @@ import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Paths;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
+import java.util.Base64;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.stubbing.OngoingStubbing;
 import software.amazon.awssdk.core.async.AsyncRequestBody;
 import software.amazon.awssdk.core.exception.SdkException;
@@ -89,6 +95,153 @@ public class SiirtotiedostoPalveluTest extends Testbase {
 
     assertEquals("source/source_sub__2026-12-08_10.15.30+0200__execution_1.json", firstFile.key);
     assertEquals("source/source_sub__2026-12-08_10.15.30+0200__execution_2.json", secondFile.key);
+  }
+
+  @Test
+  public void testIfNoneMatchAppliesOnlyToSaveWithExecutionStartTime() {
+    mockSequenceForSave(0, 0);
+    final byte[] data = "[]".getBytes(UTF_8);
+
+    siirtotiedostoPalvelu.saveSiirtotiedosto(
+        "source", "sub", "", "old", 1, new ByteArrayInputStream(data), 0);
+    siirtotiedostoPalvelu.saveSiirtotiedosto(
+        "source", "sub", "", "new", 1, new ByteArrayInputStream(data), 0, 0L);
+
+    ArgumentCaptor<PutObjectRequest> requests = ArgumentCaptor.forClass(PutObjectRequest.class);
+    verify(client, times(2)).putObject(requests.capture(), any(AsyncRequestBody.class));
+    assertNull(requests.getAllValues().get(0).ifNoneMatch());
+    assertNull(requests.getAllValues().get(0).checksumAlgorithm());
+    assertEquals("*", requests.getAllValues().get(1).ifNoneMatch());
+    assertEquals(ChecksumAlgorithm.SHA256, requests.getAllValues().get(1).checksumAlgorithm());
+    assertFalse(requests.getAllValues().get(1).metadata().containsKey("content-sha256"));
+  }
+
+  @Test
+  public void testConditionalWriteRetriesAfterConflict() {
+    mockSequenceForSave(0, 0);
+    CompletableFuture<PutObjectResponse> conflict = new CompletableFuture<>();
+    conflict.completeExceptionally(S3Exception.builder().statusCode(409).build());
+    when(client.putObject(any(PutObjectRequest.class), any(AsyncRequestBody.class)))
+        .thenReturn(conflict, completedFuture(PutObjectResponse.builder().build()));
+
+    assertNotNull(
+        siirtotiedostoPalvelu.saveSiirtotiedosto(
+            "source",
+            "sub",
+            "",
+            "execution",
+            1,
+            new ByteArrayInputStream("[]".getBytes(UTF_8)),
+            1,
+            0L));
+    verify(client, times(2)).putObject(any(PutObjectRequest.class), any(AsyncRequestBody.class));
+  }
+
+  @Test
+  public void testConditionalWriteAcceptsSameContentAfterPreconditionFailure() {
+    byte[] content = "[]".getBytes(UTF_8);
+    CompletableFuture<PutObjectResponse> preconditionFailed = new CompletableFuture<>();
+    preconditionFailed.completeExceptionally(S3Exception.builder().statusCode(412).build());
+    when(client.putObject(any(PutObjectRequest.class), any(AsyncRequestBody.class)))
+        .thenReturn(preconditionFailed);
+    when(client.getObjectAttributes(any(GetObjectAttributesRequest.class)))
+        .thenReturn(
+            completedFuture(
+                GetObjectAttributesResponse.builder()
+                    .checksum(Checksum.builder().checksumSHA256(sha256(content)).build())
+                    .build()));
+
+    ObjectMetadata metadata =
+        siirtotiedostoPalvelu.saveSiirtotiedosto(
+            "source", "sub", "", "execution", 1, new ByteArrayInputStream(content), 0, 0L);
+    assertNotNull(metadata);
+    ArgumentCaptor<GetObjectAttributesRequest> request =
+        ArgumentCaptor.forClass(GetObjectAttributesRequest.class);
+    verify(client).getObjectAttributes(request.capture());
+    assertTrue(request.getValue().objectAttributes().contains(ObjectAttributes.CHECKSUM));
+  }
+
+  @Test
+  public void testConditionalWriteRejectsDifferentContentAfterPreconditionFailure() {
+    mockSequenceForSave(0, 0);
+    CompletableFuture<PutObjectResponse> preconditionFailed = new CompletableFuture<>();
+    preconditionFailed.completeExceptionally(S3Exception.builder().statusCode(412).build());
+    when(client.putObject(any(PutObjectRequest.class), any(AsyncRequestBody.class)))
+        .thenReturn(preconditionFailed);
+    when(client.getObjectAttributes(any(GetObjectAttributesRequest.class)))
+        .thenReturn(
+            completedFuture(
+                GetObjectAttributesResponse.builder()
+                    .checksum(Checksum.builder().checksumSHA256("different").build())
+                    .build()));
+
+    assertThrows(
+        DocumentIdAlreadyExistsException.class,
+        () ->
+            siirtotiedostoPalvelu.saveSiirtotiedosto(
+                "source",
+                "sub",
+                "",
+                "execution",
+                1,
+                new ByteArrayInputStream("[]".getBytes(UTF_8)),
+                0,
+                0L));
+  }
+
+  @Test
+  public void testConditionalWriteRejectsObjectWithoutSha256Checksum() {
+    CompletableFuture<PutObjectResponse> preconditionFailed = new CompletableFuture<>();
+    preconditionFailed.completeExceptionally(S3Exception.builder().statusCode(412).build());
+    when(client.putObject(any(PutObjectRequest.class), any(AsyncRequestBody.class)))
+        .thenReturn(preconditionFailed);
+    when(client.getObjectAttributes(any(GetObjectAttributesRequest.class)))
+        .thenReturn(completedFuture(GetObjectAttributesResponse.builder().build()));
+
+    assertThrows(
+        DocumentIdAlreadyExistsException.class,
+        () ->
+            siirtotiedostoPalvelu.saveSiirtotiedosto(
+                "source",
+                "sub",
+                "",
+                "execution",
+                1,
+                new ByteArrayInputStream("[]".getBytes(UTF_8)),
+                0,
+                0L));
+  }
+
+  @Test
+  public void testConditionalWriteRetriesAttributeFailure() {
+    byte[] content = "[]".getBytes(UTF_8);
+    CompletableFuture<PutObjectResponse> preconditionFailed = new CompletableFuture<>();
+    preconditionFailed.completeExceptionally(S3Exception.builder().statusCode(412).build());
+    when(client.putObject(any(PutObjectRequest.class), any(AsyncRequestBody.class)))
+        .thenReturn(preconditionFailed);
+    CompletableFuture<GetObjectAttributesResponse> attributeFailure = new CompletableFuture<>();
+    attributeFailure.completeExceptionally(new Testbase.RetryableException(SdkException.builder()));
+    when(client.getObjectAttributes(any(GetObjectAttributesRequest.class)))
+        .thenReturn(
+            attributeFailure,
+            completedFuture(
+                GetObjectAttributesResponse.builder()
+                    .checksum(Checksum.builder().checksumSHA256(sha256(content)).build())
+                    .build()));
+
+    assertNotNull(
+        siirtotiedostoPalvelu.saveSiirtotiedosto(
+            "source", "sub", "", "execution", 1, new ByteArrayInputStream(content), 1, 0L));
+    verify(client, times(2)).getObjectAttributes(any(GetObjectAttributesRequest.class));
+  }
+
+  private static String sha256(byte[] content) {
+    try {
+      return Base64.getEncoder()
+          .encodeToString(MessageDigest.getInstance("SHA-256").digest(content));
+    } catch (NoSuchAlgorithmException e) {
+      throw new AssertionError(e);
+    }
   }
 
   @Test
