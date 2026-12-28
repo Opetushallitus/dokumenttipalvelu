@@ -73,7 +73,7 @@ public class SiirtotiedostoPalveluTest extends Testbase {
     final byte[] data = "[]".getBytes(UTF_8);
 
     final ObjectMetadata firstFile =
-        siirtotiedostoPalvelu.saveSiirtotiedosto(
+        siirtotiedostoPalvelu.saveUniqueSiirtotiedosto(
             "source",
             "sub",
             "",
@@ -83,7 +83,7 @@ public class SiirtotiedostoPalveluTest extends Testbase {
             0,
             executionStartedAtEpochMillis);
     final ObjectMetadata secondFile =
-        siirtotiedostoPalvelu.saveSiirtotiedosto(
+        siirtotiedostoPalvelu.saveUniqueSiirtotiedosto(
             "source",
             "sub",
             "",
@@ -104,7 +104,7 @@ public class SiirtotiedostoPalveluTest extends Testbase {
 
     siirtotiedostoPalvelu.saveSiirtotiedosto(
         "source", "sub", "", "old", 1, new ByteArrayInputStream(data), 0);
-    siirtotiedostoPalvelu.saveSiirtotiedosto(
+    siirtotiedostoPalvelu.saveUniqueSiirtotiedosto(
         "source", "sub", "", "new", 1, new ByteArrayInputStream(data), 0, 0L);
 
     ArgumentCaptor<PutObjectRequest> requests = ArgumentCaptor.forClass(PutObjectRequest.class);
@@ -125,7 +125,7 @@ public class SiirtotiedostoPalveluTest extends Testbase {
         .thenReturn(conflict, completedFuture(PutObjectResponse.builder().build()));
 
     assertNotNull(
-        siirtotiedostoPalvelu.saveSiirtotiedosto(
+        siirtotiedostoPalvelu.saveUniqueSiirtotiedosto(
             "source",
             "sub",
             "",
@@ -135,6 +135,29 @@ public class SiirtotiedostoPalveluTest extends Testbase {
             1,
             0L));
     verify(client, times(2)).putObject(any(PutObjectRequest.class), any(AsyncRequestBody.class));
+  }
+
+  @Test
+  public void testConditionalWriteRetriesWhenObjectDisappearsBeforeChecksumRead() {
+    CompletableFuture<PutObjectResponse> alreadyExists = new CompletableFuture<>();
+    alreadyExists.completeExceptionally(S3Exception.builder().statusCode(412).build());
+    when(client.putObject(any(PutObjectRequest.class), any(AsyncRequestBody.class)))
+        .thenReturn(alreadyExists, completedFuture(PutObjectResponse.builder().build()));
+    CompletableFuture<GetObjectAttributesResponse> missingObject = new CompletableFuture<>();
+    missingObject.completeExceptionally(S3Exception.builder().statusCode(404).build());
+    when(client.getObjectAttributes(any(GetObjectAttributesRequest.class)))
+        .thenReturn(missingObject, completedFuture(GetObjectAttributesResponse.builder().build()));
+
+    ObjectMetadata metadata =
+        siirtotiedostoPalvelu.saveUniqueSiirtotiedosto(
+            "source", "sub", "", "execution", 1, new ByteArrayInputStream("[]".getBytes(UTF_8)), 1, 0L);
+
+    ArgumentCaptor<PutObjectRequest> requests = ArgumentCaptor.forClass(PutObjectRequest.class);
+    verify(client, times(2)).putObject(requests.capture(), any(AsyncRequestBody.class));
+    for (PutObjectRequest request : requests.getAllValues()) {
+      assertEquals(metadata.key, request.key());
+      assertEquals("*", request.ifNoneMatch());
+    }
   }
 
   @Test
@@ -152,7 +175,7 @@ public class SiirtotiedostoPalveluTest extends Testbase {
                     .build()));
 
     ObjectMetadata metadata =
-        siirtotiedostoPalvelu.saveSiirtotiedosto(
+        siirtotiedostoPalvelu.saveUniqueSiirtotiedosto(
             "source", "sub", "", "execution", 1, new ByteArrayInputStream(content), 0, 0L);
     assertNotNull(metadata);
     ArgumentCaptor<GetObjectAttributesRequest> request =
@@ -178,7 +201,7 @@ public class SiirtotiedostoPalveluTest extends Testbase {
     assertThrows(
         DocumentIdAlreadyExistsException.class,
         () ->
-            siirtotiedostoPalvelu.saveSiirtotiedosto(
+            siirtotiedostoPalvelu.saveUniqueSiirtotiedosto(
                 "source",
                 "sub",
                 "",
@@ -201,7 +224,7 @@ public class SiirtotiedostoPalveluTest extends Testbase {
     assertThrows(
         DocumentIdAlreadyExistsException.class,
         () ->
-            siirtotiedostoPalvelu.saveSiirtotiedosto(
+            siirtotiedostoPalvelu.saveUniqueSiirtotiedosto(
                 "source",
                 "sub",
                 "",
@@ -230,7 +253,7 @@ public class SiirtotiedostoPalveluTest extends Testbase {
                     .build()));
 
     assertNotNull(
-        siirtotiedostoPalvelu.saveSiirtotiedosto(
+        siirtotiedostoPalvelu.saveUniqueSiirtotiedosto(
             "source", "sub", "", "execution", 1, new ByteArrayInputStream(content), 1, 0L));
     verify(client, times(2)).getObjectAttributes(any(GetObjectAttributesRequest.class));
   }

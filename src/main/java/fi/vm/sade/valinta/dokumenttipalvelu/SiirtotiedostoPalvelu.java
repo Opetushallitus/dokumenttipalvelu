@@ -113,6 +113,13 @@ public class SiirtotiedostoPalvelu extends Dokumenttipalvelu {
    * generated separately for each call and has second precision, so repeated calls may create
    * separate files. If a key already exists, its content is overwritten.
    *
+   * <p>If an upload fails after consuming the input stream, a retry may write an empty S3 object
+   * and report success.
+   *
+   * @deprecated Use {@link #saveUniqueSiirtotiedosto(String, String, String, String, int,
+   *     InputStream, int, long)} when overwriting an existing S3 object is not required. Its separate name is needed because
+   *    the endpoint uses a new header. If overwriting is required, add a new version of
+   *    saveSiirtotiedosto that accepts the execution start time as a parameter.
    * @param sourceSystem Source system of this siirtotiedosto, e.g. kouta, ataru, etc. Value is
    *     mandatory.
    * @param subCategory More specific description of the contents, e.g. haku, hakukohde, application
@@ -128,6 +135,7 @@ public class SiirtotiedostoPalvelu extends Dokumenttipalvelu {
    *     caused by some temporary / recoverable error
    * @return Metadata describing the document.
    */
+  @Deprecated
   public ObjectMetadata saveSiirtotiedosto(
       final String sourceSystem,
       final String subCategory,
@@ -172,7 +180,7 @@ public class SiirtotiedostoPalvelu extends Dokumenttipalvelu {
    *     with second precision.
    * @return Metadata describing the document.
    */
-  public ObjectMetadata saveSiirtotiedosto(
+  public ObjectMetadata saveUniqueSiirtotiedosto(
       final String sourceSystem,
       final String subCategory,
       final String additionalInfo,
@@ -278,9 +286,15 @@ public class SiirtotiedostoPalvelu extends Dokumenttipalvelu {
         return throwOrReturnRetryableError(exp);
       }
     }
-
-    GetObjectAttributesResponse attributes =
-        getWithRetry(() -> getObjectAttributesWithChecksumAsync(key), retryCount);
+    GetObjectAttributesResponse attributes;
+    try {
+      attributes = getWithRetry(() -> getObjectAttributesWithChecksumAsync(key), retryCount);
+    } catch (RuntimeException exp) {
+      if (s3StatusCode(exp) == 404) {
+        return new SaveOperationData(exp);
+      }
+      throw exp;
+    }
     String existingSha256 =
         attributes.checksum() == null ? null : attributes.checksum().checksumSHA256();
     if (!sha256(content).equals(existingSha256)) {
